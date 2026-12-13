@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -240,7 +241,18 @@ def main():
         status, audio = synth(key, text, voice, args.format, args.timeout)
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(audio)
+        # 原子落盘：先写同目录临时文件再替换，写一半失败不毁已有成品
+        fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=".tts-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(audio)
+            os.replace(tmp, out)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         print(f"[ok] HTTP {status}，{len(audio)} 字节 → {out}")
         return 0
     except urllib.error.HTTPError as e:

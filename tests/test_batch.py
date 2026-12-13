@@ -40,6 +40,19 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(manifest.read_text(encoding="utf-8"), "file 'old.mp3'\n")
             self.assertFalse((outdir / "001.mp3").exists())
 
+    def test_single_output_write_is_atomic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = pathlib.Path(directory) / "out.mp3"
+            out.write_bytes(b"old-audio")
+            with patch.object(tts, "load_key", return_value="mock-key"), patch.object(
+                tts, "synth", return_value=(200, b"new-audio")
+            ), patch.object(tts.os, "replace", side_effect=OSError("disk full")), patch(
+                "sys.argv", ["tts.py", "你好", "-o", str(out)]
+            ), patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(tts.main(), 1)
+            self.assertEqual(out.read_bytes(), b"old-audio")
+            self.assertEqual([p.name for p in pathlib.Path(directory).iterdir()], ["out.mp3"])
+
     def test_invalid_utf8_input_returns_input_error(self):
         with tempfile.TemporaryDirectory() as directory:
             source = pathlib.Path(directory) / "bad.txt"

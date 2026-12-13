@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | [English](README.en.md) | [日本語](README.ja.md)
 
-Fish Audio's flagship S3 Pro model has a free tier, `s3-pro-free`: the same model can be called for $0, without a payment card, even when the API balance is zero. **Limited-time offer: the official notice says it is free through 2026-12-31.** It is not permanently free. The skill probes availability first and reports honestly when the window closes.
+Fish Audio's flagship S3 Pro model has a free tier, `s3-pro-free`: per the official announcement, the same model can be called for $0, without a payment card, even when the API balance is zero (verified with this project's account on 2026-12-13; vendor policy and per-account availability can change and are not guaranteed — run `--probe` before batch work). **Limited-time offer: the official notice says it is free through 2026-12-31.** It is not permanently free. The skill probes availability first and reports honestly when the window closes.
 
 The skill guides an agent through registration and API use. You only need to help with sign-in.
 
