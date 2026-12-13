@@ -1,5 +1,7 @@
 # fish-tts-free：Fish Audio 免费配音
 
+[简体中文](README.md) | [English](README.en.md) | [日本語](README.ja.md)
+
 Fish Audio 旗舰模型 S3 Pro 的免费档 `s3-pro-free`：
 同一个模型，$0、免绑卡、API 余额为 0 照样能调。
 **限时窗口：官方写明免费至 2026-12-31**，不是永久免费，

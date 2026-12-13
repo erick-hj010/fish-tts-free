@@ -13,6 +13,7 @@ key 只从环境变量 FISH_API_KEY（兼容别名 FISH_AUDIO_API_KEY）读，
   python3 tts.py --batch script.txt --outdir parts/   # 安全分段批量
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -33,6 +34,9 @@ def load_key():
             return val.removeprefix("Bearer ").strip()
     p = Path.home() / ".config" / "fish-tts-free" / "key"
     if p.exists():
+        if os.name == "posix" and p.stat().st_mode & 0o077:
+            raise PermissionError(
+                f"key 文件权限过宽：{p}（组/其他用户可读），请 chmod 600 后重试")
         return p.read_text(encoding="utf-8").strip().removeprefix("Bearer ").strip()
     return ""
 
@@ -52,32 +56,33 @@ def synth_once(key, text, voice=None, fmt="mp3", timeout=120):
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        ctype = resp.headers.get("Content-Type", "")
-        chunks = []
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        audio = b"".join(chunks)
-        if not audio or "json" in ctype or "html" in ctype or "text" in ctype:
+        ctype = resp.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        if resp.status != 200 or not (ctype.startswith("audio/") or ctype in (
+                "application/octet-stream", "application/ogg")):
             raise ValueError(
-                f"响应不是音频（Content-Type={ctype or '未知'}，{len(audio)} 字节）："
-                f"{audio[:300].decode('utf-8', 'replace')}")
+                f"响应不是音频（HTTP {resp.status}，Content-Type={ctype or '未知'}）")
+        # 整读走严格路径：Content-Length 对不上时 IncompleteRead 抛错，
+        # 截断的音频绝不当成功落盘。
+        audio = resp.read()
+        if not audio:
+            raise ValueError("响应不是音频（音频为空）")
         return resp.status, audio
 
 
 def synth(key, text, voice=None, fmt="mp3", timeout=120):
-    """429/5xx/网络异常指数退避重试，连败 3 次再停。"""
+    """429、部分 5xx 与传输异常指数退避重试，连败 3 次再停；
+    非音频响应等不可恢复错误立即上抛，不重复发送。"""
     last = None
     for attempt in range(3):
         try:
             return synth_once(key, text, voice, fmt, timeout)
         except urllib.error.HTTPError as e:
-            if e.code not in (429, 502, 503, 504) or attempt == 2:
+            if e.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                raise
+            if e.headers and e.headers.get("Retry-After"):
                 raise
             last = e
-        except Exception as e:
+        except (OSError, http.client.IncompleteRead) as e:
             last = e
             if attempt == 2:
                 raise
@@ -110,11 +115,18 @@ def split_segments(text, limit=200):
             buf = ""
     if buf:
         fixed.append(buf)
+    for index, segment in enumerate(fixed, 1):
+        if len(segment) > limit:
+            raise ValueError(
+                f"第 {index} 段 {len(segment)} 字符超过上限 {limit}："
+                "单句过长或标签未闭合，请在标签外手动断句后重试")
     return fixed
 
 
 def fail_http(e):
     detail = e.read().decode("utf-8", "replace")[:500]
+    retry_after = e.headers.get("Retry-After") if e.headers else None
+    e.close()
     hint = {
         401: "key 无效或与账号不匹配，查 FISH_API_KEY。",
         402: "先确认 header 里 model 是 s3-pro-free；若已是，"
@@ -125,6 +137,8 @@ def fail_http(e):
         422: "参数校验失败：看返回详情逐项对。",
         429: "触发限流：已退避重试仍失败，降速后再跑，不要并发猛打。",
     }.get(e.code, "看返回详情；5xx 多为服务端问题，稍后重试。")
+    if retry_after:
+        hint += f" 服务端要求等待 Retry-After={retry_after}。"
     print(f"[失败] HTTP {e.code}：{detail}\n提示：{hint}", file=sys.stderr)
     return 1
 
@@ -147,7 +161,13 @@ def main():
         print("[缺] text / --file / --batch 只能给一个。", file=sys.stderr)
         return 2
 
-    key = load_key()
+    if args.timeout <= 0:
+        ap.error("--timeout 必须为正数")
+    try:
+        key = load_key()
+    except (OSError, UnicodeError) as e:
+        print(f"[缺] 读不了 key：{e}", file=sys.stderr)
+        return 2
     if not key:
         print("[缺] 没找到 key：设环境变量 FISH_API_KEY，"
               "或把 key 放 ~/.config/fish-tts-free/key（0600）。"
@@ -162,8 +182,8 @@ def main():
     def read_file(path):
         try:
             return Path(path).read_text(encoding="utf-8").strip()
-        except OSError as e:
-            print(f"[缺] 读不了文件 {path}：{e}", file=sys.stderr)
+        except (OSError, UnicodeError) as e:
+            print(f"[缺] 读不了文件 {path}（须 UTF-8 编码）：{e}", file=sys.stderr)
             return None
 
     try:
@@ -177,25 +197,35 @@ def main():
             text = read_file(args.batch)
             if text is None:
                 return 2
-            segs = split_segments(text)
+            try:
+                segs = split_segments(text)
+            except ValueError as e:
+                print(f"[缺] 分段失败：{e}", file=sys.stderr)
+                return 2
             if not segs:
                 print("[缺] 文件里没有可合成的文本。", file=sys.stderr)
                 return 2
             outdir = Path(args.outdir)
             outdir.mkdir(parents=True, exist_ok=True)
+            if (outdir / "manifest.txt").exists() or any(
+                    (outdir / f"{i:03d}.{args.format}").exists()
+                    for i in range(1, len(segs) + 1)):
+                print("[失败] 目标目录已有同名批次文件（旧清单/分段），"
+                      "拒绝混批覆盖；请换新的 --outdir。", file=sys.stderr)
+                return 2
             manifest = []
             for i, seg in enumerate(segs, 1):
                 status, audio = synth(key, seg, voice, args.format, args.timeout)
                 name = f"{i:03d}.{args.format}"
-                (outdir / name).write_bytes(audio)
+                with (outdir / name).open("xb") as output:
+                    output.write(audio)
                 manifest.append(name)
                 print(f"[ok] {i}/{len(segs)} HTTP {status} "
                       f"{len(audio)} 字节 → {outdir / name}")
                 if i < len(segs):
                     time.sleep(1)  # 段间间隔，护免费档限流
-            (outdir / "manifest.txt").write_text(
-                "\n".join(f"file '{n}'" for n in manifest) + "\n",
-                encoding="utf-8")
+            with (outdir / "manifest.txt").open("x", encoding="utf-8") as output:
+                output.writelines(f"file '{n}'\n" for n in manifest)
             print(f"[ok] 共 {len(segs)} 段，清单 {outdir / 'manifest.txt'}，"
                   f"合并：ffmpeg -f concat -safe 0 -i {outdir}/manifest.txt "
                   f"-c copy full.{args.format}")
