@@ -139,6 +139,9 @@ def fail_http(e):
         429: "触发限流：已退避重试仍失败，降速后再跑，不要并发猛打。",
     }.get(e.code, "看返回详情；5xx 多为服务端问题，稍后重试。")
     if retry_after:
+        if e.code == 429:
+            hint = ("触发限流：服务端要求等待后再跑，本次未重试；"
+                    "降低调用频率，不要并发猛打。")
         hint += f" 服务端要求等待 Retry-After={retry_after}。"
     print(f"[失败] HTTP {e.code}：{detail}\n提示：{hint}", file=sys.stderr)
     return 1
@@ -158,7 +161,7 @@ def main():
                     help="只发一句短文本探活免费窗口，不写文件")
     args = ap.parse_args()
 
-    if sum(bool(x) for x in (args.text, args.file, args.batch)) > 1:
+    if sum(x is not None for x in (args.text, args.file, args.batch)) > 1:
         print("[缺] text / --file / --batch 只能给一个。", file=sys.stderr)
         return 2
 
