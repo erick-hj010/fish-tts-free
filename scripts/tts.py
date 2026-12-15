@@ -21,11 +21,36 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 ENDPOINT = "https://api.fish.audio/v1/tts"
 MODEL = "s3-pro-free"
+
+
+class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """跨主机（或 https 降级 http）重定向时剥离 Authorization。
+
+    urllib 默认把请求头原样复制到重定向目标，跨主机等于把 key
+    送给第三方；剥离后照常跟随，同主机重定向不受影响。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        old = urllib.parse.urlsplit(req.full_url)
+        target = urllib.parse.urlsplit(newurl)
+        if (target.hostname or "").lower() != (old.hostname or "").lower() or (
+                old.scheme == "https" and target.scheme != "https"):
+            for store in (new.headers, new.unredirected_hdrs):
+                for name in [k for k in store if k.lower() == "authorization"]:
+                    del store[name]
+        return new
+
+
+_OPENER = urllib.request.build_opener(_StripAuthRedirectHandler)
 
 
 def load_key():
@@ -56,7 +81,7 @@ def synth_once(key, text, voice=None, fmt="mp3", timeout=120):
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _OPENER.open(req, timeout=timeout) as resp:
         ctype = resp.headers.get("Content-Type", "").partition(";")[0].strip().lower()
         if resp.status != 200 or not (ctype.startswith("audio/") or ctype in (
                 "application/octet-stream", "application/ogg")):
@@ -82,6 +107,7 @@ def synth(key, text, voice=None, fmt="mp3", timeout=120):
                 raise
             if e.headers and e.headers.get("Retry-After"):
                 raise
+            e.close()  # 重试中间的错误响应及时关连接；上抛路径留给 fail_http 读正文
             last = e
         except (OSError, http.client.IncompleteRead) as e:
             last = e
@@ -89,6 +115,35 @@ def synth(key, text, voice=None, fmt="mp3", timeout=120):
                 raise
         time.sleep(2 ** attempt * 2)
     raise last
+
+
+_TAG_RE = re.compile(
+    r"<(?P<close>/)?(?P<name>[A-Za-z][\w:-]*)(?:\s[^<>]*?)?(?P<self>/)?>")
+
+
+def _markup_balanced(text):
+    """方括号计数配平 + 尖括号标签按名配对（普通 `<` 比较号不算标签）。"""
+    if text.count("[") != text.count("]"):
+        return False
+    stack = []
+    for m in _TAG_RE.finditer(text):
+        if m.group("close"):
+            if not stack or stack.pop() != m.group("name"):
+                return False
+        elif not m.group("self"):
+            stack.append(m.group("name"))
+    return not stack
+
+
+def extract_voice_id(voice):
+    """从 fish.audio/m/<id> 链接提取 reference_id；非链接原样返回。"""
+    if "fish.audio/m/" not in voice:
+        return voice
+    tail = voice.split("fish.audio/m/", 1)[1]
+    voice_id = re.split(r"[/?#]", tail, maxsplit=1)[0].strip()
+    if not voice_id:
+        raise ValueError("链接里没有 reference_id")
+    return voice_id
 
 
 def split_segments(text, limit=200):
@@ -110,12 +165,11 @@ def split_segments(text, limit=200):
     fixed, buf = [], ""
     for seg in segs:
         buf = (buf + seg) if buf else seg
-        if buf.count("[") == buf.count("]") and \
-                len(re.findall(r"<(?!/)", buf)) == len(re.findall(r"</", buf)):
+        if _markup_balanced(buf):
             fixed.append(buf)
             buf = ""
     if buf:
-        fixed.append(buf)
+        raise ValueError("标签未闭合或标签名称不匹配，请检查后重试")
     for index, segment in enumerate(fixed, 1):
         if len(segment) > limit:
             raise ValueError(
@@ -125,7 +179,11 @@ def split_segments(text, limit=200):
 
 
 def fail_http(e):
-    detail = e.read().decode("utf-8", "replace")[:500]
+    try:
+        # 限读：2001 字节保证中文详情也能凑满 500 字符，不整读超大错误体
+        detail = e.read(2001).decode("utf-8", "replace")[:500]
+    except Exception:
+        detail = ""
     retry_after = e.headers.get("Retry-After") if e.headers else None
     e.close()
     hint = {
@@ -164,6 +222,11 @@ def main():
     if sum(x is not None for x in (args.text, args.file, args.batch)) > 1:
         print("[缺] text / --file / --batch 只能给一个。", file=sys.stderr)
         return 2
+    if args.probe and any(
+            x is not None for x in (args.text, args.file, args.batch)):
+        print("[缺] --probe 不能与 text / --file / --batch 同用。",
+              file=sys.stderr)
+        return 2
 
     if args.timeout <= 0:
         ap.error("--timeout 必须为正数")
@@ -179,9 +242,17 @@ def main():
         return 2
 
     voice = args.voice
-    if voice and "fish.audio/m/" in voice:
-        voice = voice.rstrip("/").rsplit("/", 1)[-1]
-        print(f"[提示] 已从链接提取 reference_id：{voice}", file=sys.stderr)
+    if voice:
+        try:
+            extracted = extract_voice_id(voice)
+        except ValueError as e:
+            print(f"[缺] --voice {e}，请给完整的声线链接或 reference_id。",
+                  file=sys.stderr)
+            return 2
+        if extracted != voice:
+            voice = extracted
+            print(f"[提示] 已从链接提取 reference_id：{voice}",
+                  file=sys.stderr)
 
     def read_file(path):
         try:
@@ -217,23 +288,29 @@ def main():
                 print("[失败] 目标目录已有同名批次文件（旧清单/分段），"
                       "拒绝混批覆盖；请换新的 --outdir。", file=sys.stderr)
                 return 2
-            manifest = []
-            for i, seg in enumerate(segs, 1):
-                status, audio = synth(key, seg, voice, args.format, args.timeout)
-                name = f"{i:03d}.{args.format}"
-                with (outdir / name).open("xb") as output:
-                    output.write(audio)
-                manifest.append(name)
-                print(f"[ok] {i}/{len(segs)} HTTP {status} "
-                      f"{len(audio)} 字节 → {outdir / name}")
-                if i < len(segs):
-                    time.sleep(1)  # 段间间隔，护免费档限流
-            with (outdir / "manifest.txt").open("x", encoding="utf-8") as output:
-                output.writelines(f"file '{n}'\n" for n in manifest)
-            print(f"[ok] 共 {len(segs)} 段，清单 {outdir / 'manifest.txt'}，"
-                  f"合并：ffmpeg -f concat -safe 0 -i {outdir}/manifest.txt "
-                  f"-c copy full.{args.format}")
-            return 0
+            try:
+                manifest = []
+                for i, seg in enumerate(segs, 1):
+                    status, audio = synth(key, seg, voice, args.format, args.timeout)
+                    name = f"{i:03d}.{args.format}"
+                    with (outdir / name).open("xb") as output:
+                        output.write(audio)
+                    manifest.append(name)
+                    print(f"[ok] {i}/{len(segs)} HTTP {status} "
+                          f"{len(audio)} 字节 → {outdir / name}")
+                    if i < len(segs):
+                        time.sleep(1)  # 段间间隔，护免费档限流
+                with (outdir / "manifest.txt").open("x", encoding="utf-8") as output:
+                    output.writelines(f"file '{n}'\n" for n in manifest)
+                print(f"[ok] 共 {len(segs)} 段，清单 {outdir / 'manifest.txt'}，"
+                      f"合并：ffmpeg -f concat -safe 0 -i {outdir}/manifest.txt "
+                      f"-c copy full.{args.format}")
+                return 0
+            except FileExistsError:
+                # 并发同目录竞态：独占创建撞上另一批的文件，只报错不覆盖、不加锁
+                print("[失败] 目标目录已有同名批次文件（可能有另一批正在跑），"
+                      "拒绝混批覆盖；请换新的 --outdir。", file=sys.stderr)
+                return 2
 
         text = read_file(args.file) if args.file else (args.text or "").strip()
         if text is None:

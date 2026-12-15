@@ -73,7 +73,7 @@ class LoadKeyTests(unittest.TestCase):
 class SynthesisTests(unittest.TestCase):
     def test_request_headers_body_format_voice_and_chunked_read(self):
         response = Response(b"a" * 65536 + b"b")
-        with mock.patch.object(tts.urllib.request, "urlopen", return_value=response) as open_url:
+        with mock.patch.object(tts._OPENER, "open", return_value=response) as open_url:
             status, payload = tts.synth_once("sek", "hello", "voice-1", "wav", 9)
         request = open_url.call_args.args[0]
         self.assertEqual(status, 200)
@@ -88,24 +88,24 @@ class SynthesisTests(unittest.TestCase):
         self.assertEqual(response.read_sizes, [-1])  # 整读严格路径，截断抛错
 
     def test_optional_voice_omitted_and_content_types_checked(self):
-        with mock.patch.object(tts.urllib.request, "urlopen", return_value=Response()) as open_url:
+        with mock.patch.object(tts._OPENER, "open", return_value=Response()) as open_url:
             tts.synth_once("k", "x")
         req = open_url.call_args.args[0]
         self.assertNotIn("reference_id", json.loads(req.data))
         for content_type in ("application/json", "text/plain", "text/html"):
             with self.subTest(content_type=content_type):
-                with mock.patch.object(tts.urllib.request, "urlopen", return_value=Response(b"<secret>" * 60, content_type)):
+                with mock.patch.object(tts._OPENER, "open", return_value=Response(b"<secret>" * 60, content_type)):
                     with self.assertRaises(ValueError) as raised:
                         tts.synth_once("k", "x")
                 self.assertLessEqual(len(str(raised.exception).split(": ", 1)[-1]), 400)
 
     def test_missing_content_type_is_rejected(self):
-        with mock.patch.object(tts.urllib.request, "urlopen", return_value=Response(b"not audio", "")):
+        with mock.patch.object(tts._OPENER, "open", return_value=Response(b"not audio", "")):
             with self.assertRaises(ValueError):
                 tts.synth_once("k", "x")
 
     def test_empty_audio_is_rejected(self):
-        with mock.patch.object(tts.urllib.request, "urlopen", return_value=Response(b"")):
+        with mock.patch.object(tts._OPENER, "open", return_value=Response(b"")):
             with self.assertRaises(ValueError):
                 tts.synth_once("k", "x")
 

@@ -36,7 +36,7 @@ class Response:
 
 class ApiTests(unittest.TestCase):
     def test_unicode_payload_and_binary_audio(self):
-        with patch.object(tts.urllib.request, "urlopen", return_value=Response(b"\xff\x00audio")) as open_url:
+        with patch.object(tts._OPENER, "open", return_value=Response(b"\xff\x00audio")) as open_url:
             status, audio = tts.synth_once("secret", "🙂 <whisper>嗨</whisper>")
         self.assertEqual((status, audio), (200, b"\xff\x00audio"))
         request = open_url.call_args.args[0]
@@ -46,7 +46,7 @@ class ApiTests(unittest.TestCase):
     def test_json_success_body_rejected_as_non_audio(self):
         response = Response(b'{"error":"bad"}')
         response.headers = {"Content-Type": "application/json"}
-        with patch.object(tts.urllib.request, "urlopen", return_value=response):
+        with patch.object(tts._OPENER, "open", return_value=response):
             with self.assertRaisesRegex(ValueError, "不是音频"):
                 tts.synth_once("secret", "hello")
 
